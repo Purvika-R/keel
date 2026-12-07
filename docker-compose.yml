@@ -1,0 +1,21 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: keel_ap_pgvector
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: keel_ap
+      POSTGRES_PASSWORD: keel_ap_dev_password
+      POSTGRES_DB: keel_ap
+    ports:
+      - "5433:5432"
+    volumes:
+      - keel_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keel_ap -d keel_ap"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  keel_pgdata:
