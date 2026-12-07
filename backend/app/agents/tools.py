@@ -3,6 +3,7 @@ import json
 import uuid
 
 from langchain_core.tools import tool
+from pydantic import AliasChoices, BaseModel, Field
 from sqlalchemy import desc, select
 
 from app.core.llm_factory import resolve_provider_config
@@ -12,6 +13,20 @@ from app.models.policy import APSettings
 from app.models.purchase_order import GoodsReceipt, PurchaseOrder
 from app.models.vendor import Vendor
 from app.services.rag_service import search_policies_rag
+
+
+class VendorReferenceInput(BaseModel):
+    vendor_reference: str = Field(
+        description=(
+            "Vendor master code or vendor name. Keel resolves this reference against the vendor master; "
+            "do not pass a display name as an internal database ID."
+        ),
+        validation_alias=AliasChoices("vendor_reference", "vendor_code", "vendor_name"),
+    )
+
+
+class SimilarInvoicesInput(VendorReferenceInput):
+    amount: float = Field(description="Invoice total amount to compare against vendor invoice history.")
 
 
 def _resolve_vendor(db, vendor_ref: str) -> Vendor | None:
@@ -28,13 +43,13 @@ def _resolve_vendor(db, vendor_ref: str) -> Vendor | None:
     return db.scalar(select(Vendor).where(Vendor.name.ilike(f"%{ref}%")))
 
 
-@tool
-def lookup_vendor_history(vendor_id: str) -> str:
-    """Look up vendor master profile, risk tier, and recent invoice history by vendor UUID, vendor_code (e.g. VND-1001), or vendor name."""
+@tool(args_schema=VendorReferenceInput)
+def lookup_vendor_history(vendor_reference: str) -> str:
+    """Look up vendor profile and recent invoice history by vendor master code or vendor name; the reference is resolved to the master vendor ID."""
     with db_session() as db:
-        vendor = _resolve_vendor(db, vendor_id)
+        vendor = _resolve_vendor(db, vendor_reference)
         if not vendor:
-            return json.dumps({"found": False, "error": f"Vendor '{vendor_id}' not found"})
+            return json.dumps({"found": False, "error": f"Vendor '{vendor_reference}' not found"})
         vid = vendor.id
         recent = db.scalars(
             select(Invoice)
@@ -46,6 +61,7 @@ def lookup_vendor_history(vendor_id: str) -> str:
         avg_amt = round(sum(amounts) / len(amounts), 2) if amounts else None
         return json.dumps({
             "found": True,
+            "vendor_id": str(vid),
             "vendor_code": vendor.vendor_code,
             "name": vendor.name,
             "status": vendor.status,
@@ -128,13 +144,13 @@ def search_ap_policies(query: str) -> str:
         return json.dumps({"results": hits})
 
 
-@tool
-def check_similar_invoices(vendor_id: str, amount: float) -> str:
-    """Check for potential split-invoice threshold evasion or duplicate patterns for a vendor (UUID, vendor_code, or name) near an amount."""
+@tool(args_schema=SimilarInvoicesInput)
+def check_similar_invoices(vendor_reference: str, amount: float) -> str:
+    """Check vendor invoice patterns by vendor master code or name and invoice amount."""
     with db_session() as db:
-        vendor = _resolve_vendor(db, vendor_id)
+        vendor = _resolve_vendor(db, vendor_reference)
         if not vendor:
-            return json.dumps({"error": f"Vendor '{vendor_id}' not found", "similar_amount_invoices": []})
+            return json.dumps({"error": f"Vendor '{vendor_reference}' not found", "similar_amount_invoices": []})
         vid = vendor.id
         target = Decimal(str(amount))
         invs = db.scalars(

@@ -8,7 +8,7 @@ import uuid
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.agents.state import APWorkflowState
 from app.agents.tools import INVESTIGATION_TOOLS
@@ -50,6 +50,7 @@ You have access to live investigation tools:
 
 INSTRUCTIONS:
 1. Call the relevant tools to gather concrete evidence (vendor history, PO/GRN details, split-invoice checks, AP policies, or OCR evidence) before concluding.
+   For lookup_vendor_history and check_similar_invoices, pass the vendor master name or code as vendor_reference. The tools resolve that reference against the vendor master; do not use the name as an internal vendor ID.
 2. NEVER invent figures, PO numbers, or policy rules. Cite only facts returned by tools or context.
 3. Note that final approval/blocking authority is enforced deterministically by policy rules—your memo provides decision support for human reviewers.
 4. Once you have gathered enough evidence, respond with valid JSON matching:
@@ -551,15 +552,30 @@ def investigate_exceptions_node(state: APWorkflowState) -> dict[str, Any]:
                     t_args = tc.get("args") or {}
                     t_id = tc.get("id") or str(uuid.uuid4())
                     tool_fn = tool_map.get(t_name)
-                    if tool_fn:
-                        result_str = tool_fn.invoke(t_args)
+                    trace_entry = {"tool": t_name, "args": t_args}
+                    if tool_fn is None:
+                        agent_degraded = True
+                        result_str = json.dumps({"error": "Unknown investigation tool", "error_type": "UnknownTool"})
+                        trace_entry.update({"status": "ERROR", "error_type": "UnknownTool"})
                     else:
-                        result_str = json.dumps({"error": f"Unknown tool {t_name}"})
-                    tool_trace_log.append({
-                        "tool": t_name,
-                        "args": t_args,
-                        "result_preview": result_str[:600],
-                    })
+                        try:
+                            result_str = tool_fn.invoke(t_args)
+                            trace_entry["status"] = "COMPLETED"
+                        except Exception as exc:
+                            agent_degraded = True
+                            error_result: dict[str, Any] = {
+                                "error": "Investigation tool failed",
+                                "error_type": type(exc).__name__,
+                            }
+                            if isinstance(exc, ValidationError):
+                                error_result["validation_errors"] = [
+                                    {"loc": [str(part) for part in item["loc"]], "message": item["msg"]}
+                                    for item in exc.errors(include_input=False)
+                                ]
+                            result_str = json.dumps(error_result)
+                            trace_entry.update({"status": "ERROR", "error_type": type(exc).__name__})
+                    trace_entry["result_preview"] = result_str[:600]
+                    tool_trace_log.append(trace_entry)
                     messages.append(ToolMessage(content=result_str, tool_call_id=t_id))
             else:
                 # Final synthesis turn if tool rounds maxed out
